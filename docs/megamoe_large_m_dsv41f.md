@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash：prefill 走 AITER large_m MegaMoE，DSpark 草稿阶段两项融合
+# DeepSeek-V4.1-Flash：prefill 走 AITER large_m MegaMoE，DSpark 草稿 hc post 融合
 
 2026-11-19，8× MI355X，DP8+EP8，`--moe-backend aiter_mega_moe`，DSpark nst5。基于 PR #1（EPLB）与 PR #2（decode 单 kernel，见 [megamoe.md](./megamoe.md)）。
 
@@ -7,7 +7,6 @@
 | commit | 内容 | 开关（默认） | 改输出 |
 |---|---|---|---|
 | prefill 走 large_m | DP 间每卡最大 token 数 ≥ 513 的 eager 调用改走 AITER `large_m`（一次量化 + 一个 persistent kernel） | `VLLM_ROCM_AITER_MEGA_MOE_LARGE_M`（1）、`VLLM_ROCM_AITER_MEGA_MOE_LARGE_M_MIN_TOKENS`（513） | 否（与多段 kernel 的 compact 路径逐位一致） |
-| 草稿 greedy markov 融合 | DSpark greedy 草稿的 5 步 markov 链：每步的 bias GEMM、加法、argmax、token 拷贝合成 2 个 Triton launch | `VLLM_DSPARK_FUSED_GREEDY_MARKOV`（1） | 否（只影响草稿；接受长度一致） |
 | 草稿 hc post 融合 | 草稿末尾的 hyper-connection post 由 fp32 torch einsum（约 7 个 kernel）改为 AITER 融合 `mhc_post`（与主模型层同一个 op） | `VLLM_DSPARK_FUSED_HC_POST`（1） | 否（只改草稿 hidden 的 bf16 舍入，目标模型逐个验证草稿 token） |
 
 ### prefill 走 large_m
@@ -26,13 +25,13 @@
 - 与 EPLB（PR #1）：`forward` 先把逻辑 id 映射成物理 id（router 已融合映射时跳过），再选路径，所以单 kernel、large_m、多段 kernel 都按物理 id dispatch。EPLB 在权重张量内原地搬移专家，各路径在 launch 时按指针读权重，重排后不需要重新绑定；fanout pair 清零只用于多段 kernel（单 kernel 与 large_m 没有 fanout mask）。8 卡迁移测试（rank 内置换 + 跨 rank 轮换）：迁移前后单 kernel（eager / graph）、large_m、多段 kernel 输出逐位一致。
 - 自动回退到多段 kernel（行为同 base）：AITER 没有 large_m 参数，或 AITER 不支持当前形状与容量（large_m 只开放 V4.1-Flash 384 专家 / top-6 / 每卡 16384；融合共享专家的 392 / top-7 与草稿 128 / top-3 都不走 large_m）。
 
-### 草稿阶段两项融合
+### 草稿 hc post 融合
 
-`vllm/models/deepseek_v41/amd/ops/fused_markov_greedy.py`、`vllm/models/deepseek_v41/amd/dspark.py`。
+`vllm/models/deepseek_v41/amd/dspark.py`。
 
-- greedy markov：step kernel 对每个词表块用一次 dot 算出所有请求的 markov bias，加上 base logits（按 head dtype 复现原循环的 bf16 舍入），取块内 argmax；pick kernel 归约各块、写 token 并 gather 下一步的 markov embedding。只在 greedy 草稿（`draft_logits` 为空）、无 acceptance estimator / confidence head / 词表裁剪 / watermark 时启用，其余情况走原循环。
 - hc post：`_aiter_mhc_supported`（hc 4，hidden % 256 == 0）时调 `torch.ops.vllm.mhc_post_aiter`，否则回到 einsum。
-- 默认打开的理由：两项都不改目标模型验证后的输出，只影响草稿。markov 融合中 bias 的 fp32 求和顺序与原 GEMM 不同，bias 的最后一位可能不同，在 argmax 接近并列时草稿 token 可能与原循环不同；实测（真实 markov 权重，2 种负载 × 3 种子）草稿 token 全部一致，整网验收中接受长度一致。hc post 用的是主模型每层都在用的 op，与 einsum 相对误差 1.3e-5。草稿 token 的差异只影响接受率。
+- 默认打开的理由：不改目标模型验证后的输出，只影响草稿。hc post 用的是主模型每层都在用的 op，与 einsum 相对误差 1.3e-5。
+- 曾评估的草稿 greedy Markov 链融合（5 步合成 2 个 Triton launch，算子级 224 → 130 µs / 步）已移除：同窗口整网 on / off A/B（6 个验收点各 2 轮）总吞吐差 −1.7%～+5.2%、平均 +0.9%，在轮间波动内，没有一致收益。
 
 ## 依赖：AITER 补丁
 
@@ -81,14 +80,13 @@ EPLB（recipe 中的 `--enable-eplb --eplb-config '{"window_size":1000,"step_int
 
 **整网**（单 kernel + large_m 相对镜像多段 kernel，random，输出 1K）：8k/0% 单卡输出 tok/s +20.5%，8k/30% +14.7%，8k/90% +16.9%，64k/0% +15.9%；SLA 最大并发 64k/30% 64 → 128、64k/90% 256 → ≥512。gsm8k 0.964 → 0.964。
 
-**草稿两项**（单卡，冷 cache，CUDA graph，真实 markov / lm_head 权重；c512 稳态形状：每卡 62～63 个请求、草稿 M 320～325）：
+**草稿 hc post**（单卡，冷 cache，CUDA graph；c512 稳态形状：每卡 62～63 个请求、草稿 M 320～325）：
 
 | 项 | 8k/90% (µs) | 8k/0% (µs) | 占草稿阶段（约 3.0 ms/步） |
 |---|---|---|---|
-| greedy markov 5 步 | 224 → 130 | 233 → 130 | −3.1% / −3.4% |
 | hc post | 87 → 10.5 | 80 → 8 | −2.5% / −2.4% |
 
-合计每步约 170 µs（约占纯 decode step 34.7 ms 的 0.5%）。
+每步约 75 µs（约占纯 decode step 34.7 ms 的 0.2%）。
 
 ## 已知问题
 
